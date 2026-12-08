@@ -17,9 +17,26 @@ env:
   BUILD_NUMBER: ${{ github.run_number }}
 
 jobs:
+  verify-tag:
+    name: Check that the tag is on main
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Compare the tagged commit with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main (compare status: $status)"
+            exit 1
+          fi
+
   linux-pkgs:
     name: Linux Packages
     runs-on: ubuntu-24.04
+    needs: verify-tag
 
     steps:
       - name: Checkout repository
@@ -66,6 +83,7 @@ jobs:
     runs-on: windows-2025
     # The signing secrets are stored in the protected "release" environment.
     environment: release
+    needs: verify-tag
     env:
       # The following environment variables are needed for the DigiCert Software Trust signing action.
       # https://docs.digicert.com/en/digicert-keylocker/ci-cd-integrations-and-deployment-pipelines/plugins/github/binary-signing-using-github-actions.html
@@ -129,6 +147,7 @@ jobs:
     runs-on: macos-26
     # The signing secrets are stored in the protected "release" environment.
     environment: release
+    needs: verify-tag
     strategy:
       matrix:
         arch: [amd64, arm64]
