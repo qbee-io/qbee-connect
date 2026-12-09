@@ -64,6 +64,8 @@ jobs:
   windows-msi:
     name: Windows Installer (MSI)
     runs-on: windows-2025
+    # The signing secrets are stored in the protected "release" environment.
+    environment: release
     env:
       # The following environment variables are needed for the DigiCert Software Trust signing action.
       # https://docs.digicert.com/en/digicert-keylocker/ci-cd-integrations-and-deployment-pipelines/plugins/github/binary-signing-using-github-actions.html
@@ -125,6 +127,8 @@ jobs:
   macos-dmg:
     name: MacOS Disk Image (DMG)
     runs-on: macos-26
+    # The signing secrets are stored in the protected "release" environment.
+    environment: release
     strategy:
       matrix:
         arch: [amd64, arm64]
