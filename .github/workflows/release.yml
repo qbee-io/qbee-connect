@@ -22,19 +22,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Install stable Go version
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: stable
+          cache: false
 
       - name: Install packaging tools
         run: |
-          go install fyne.io/tools/cmd/fyne@latest
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          go install fyne.io/tools/cmd/fyne@v1.7.4
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 
       - name: Installing OS dependencies
         shell: bash
@@ -85,17 +86,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Install stable Go version
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: stable
+          cache: false
 
       - name: Install Fyne tool
-        run: go install fyne.io/tools/cmd/fyne@latest
+        run: go install fyne.io/tools/cmd/fyne@v1.7.4
 
       - name: Installing Wix
         run: |
@@ -110,9 +112,10 @@ jobs:
         run: fyne package --release --app-version ${{ env.VERSION }} --app-build ${{ env.BUILD_NUMBER }}
       
       - name: Sign the binary
-        uses: digicert/code-signing-software-trust-action@v1
+        uses: digicert/code-signing-software-trust-action@fae23a455ba4bde62b64fd7cb2f81ade788f5a95 # v1.2.1
         with:
           simple-signing-mode: true
+          use-github-caching-service: false
           keypair-alias: ${{ secrets.SM_KEYPAIR_ALIAS }}
           input: qbee-connect.exe
 
@@ -120,9 +123,10 @@ jobs:
         run: dotnet build windows -c Release -a x64
 
       - name: Sign the MSI
-        uses: digicert/code-signing-software-trust-action@v1
+        uses: digicert/code-signing-software-trust-action@fae23a455ba4bde62b64fd7cb2f81ade788f5a95 # v1.2.1
         with:
           simple-signing-mode: true
+          use-github-caching-service: false
           keypair-alias: ${{ secrets.SM_KEYPAIR_ALIAS }}
           input: windows\bin\Release\qbee-connect.msi
 
@@ -145,17 +149,18 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Install stable Go version
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: stable
+          cache: false
 
       - name: Install Fyne tool
-        run: go install fyne.io/tools/cmd/fyne@latest
+        run: go install fyne.io/tools/cmd/fyne@v1.7.4
 
       - name: Install create-dmg tool
         run: brew install create-dmg
