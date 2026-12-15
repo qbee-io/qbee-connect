@@ -12,6 +12,7 @@ import (
 
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
+	"go.qbee.io/client"
 	"go.qbee.io/connect/internal/testutil"
 )
 
@@ -55,6 +56,20 @@ func tokenAfterPending(pending int32) http.HandlerFunc {
 func waitForRefresh(t *testing.T, d *fakeDelegate) {
 	t.Helper()
 	eventually(t, func() bool { n, _ := d.refreshes(); return n > 0 }, "UI refreshed")
+}
+
+func waitForError(t *testing.T, d *fakeDelegate) {
+	t.Helper()
+	eventually(t, func() bool { return len(d.errorMessages()) > 0 }, "error reported")
+}
+
+func waitForPoll(t *testing.T, s *pollSession) {
+	t.Helper()
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poll goroutine did not return")
+	}
 }
 
 func overlayCount(d *fakeDelegate) int {
@@ -112,8 +127,11 @@ func TestNewLoginDialog_Success(t *testing.T) {
 	NewLoginDialog(d)
 	waitForRefresh(t, d)
 
-	if loggedIn, persisted := d.calls(); loggedIn != 1 || persisted != 1 {
-		t.Errorf("SetLoggedIn calls = %d, PersistLoginConfig calls = %d, want 1 and 1", loggedIn, persisted)
+	if fetched, setUser, persisted := d.calls(); fetched != 1 || setUser != 1 || persisted != 1 {
+		t.Errorf("FetchUser calls = %d, SetUser calls = %d, PersistLoginConfig calls = %d, want 1 each", fetched, setUser, persisted)
+	}
+	if d.fetchedWith == d.cli || d.fetchedWith.GetAuthToken() != "new-token" {
+		t.Error("the user must be loaded with a separate client holding the new tokens")
 	}
 	if d.cli.GetAuthToken() != "new-token" || d.cli.GetRefreshToken() != "new-refresh" {
 		t.Errorf("tokens = %q, %q", d.cli.GetAuthToken(), d.cli.GetRefreshToken())
@@ -194,13 +212,13 @@ func TestNewLoginDialog_Failures(t *testing.T) {
 
 			var called atomic.Bool
 			NewAccountLoginDialog(d, "Beta", func() { called.Store(true) })
-			waitForRefresh(t, d)
+			waitForError(t, d)
 
 			if msgs := d.errorMessages(); len(msgs) != 1 || msgs[0] != tt.wantMsg {
 				t.Errorf("messages = %q, want %q", msgs, tt.wantMsg)
 			}
-			if loggedIn, _ := d.calls(); loggedIn != 0 {
-				t.Errorf("SetLoggedIn must not be called, got %d calls", loggedIn)
+			if fetched, _, _ := d.calls(); fetched != 0 {
+				t.Errorf("FetchUser must not be called, got %d calls", fetched)
 			}
 			if d.cli.GetAuthToken() != "old-token" {
 				t.Errorf("auth token = %q, want the old one", d.cli.GetAuthToken())
@@ -227,7 +245,7 @@ func TestNewLoginDialog_CodeExpiresWhileWaiting(t *testing.T) {
 	})
 
 	NewLoginDialog(d)
-	waitForRefresh(t, d)
+	waitForError(t, d)
 
 	if msgs := d.errorMessages(); len(msgs) != 1 || msgs[0] != "device code has expired" {
 		t.Errorf("messages = %q", msgs)
@@ -263,8 +281,8 @@ func TestNewLoginDialog_CloseCancelsSignIn(t *testing.T) {
 	if d.cli.GetAuthToken() != "old-token" {
 		t.Errorf("auth token = %q, want the old one", d.cli.GetAuthToken())
 	}
-	if loggedIn, persisted := d.calls(); loggedIn != 0 || persisted != 0 {
-		t.Errorf("SetLoggedIn calls = %d, PersistLoginConfig calls = %d, want none", loggedIn, persisted)
+	if fetched, setUser, persisted := d.calls(); fetched != 0 || setUser != 0 || persisted != 0 {
+		t.Errorf("FetchUser calls = %d, SetUser calls = %d, PersistLoginConfig calls = %d, want none", fetched, setUser, persisted)
 	}
 	if n, _ := d.refreshes(); n != 0 {
 		t.Errorf("refreshes = %d, want 0", n)
@@ -288,17 +306,17 @@ func TestPollSession_AcceptAfterClose(t *testing.T) {
 	}
 }
 
-func TestNewLoginDialog_UserLoadFailsRestoresTokens(t *testing.T) {
+func TestNewLoginDialog_UserLoadFailsKeepsTokens(t *testing.T) {
 	fastPolling(t)
 	d := newFakeDelegate(t)
 	loginServer(t, d, tokenAfterPending(0))
 	d.cli.WithAuthToken("old-token")
 	d.cli.SetRefreshToken("old-refresh")
-	d.loggedInErr = errors.New("user unavailable")
+	d.fetchErr = errors.New("user unavailable")
 
 	var called atomic.Bool
 	NewAccountLoginDialog(d, "Beta", func() { called.Store(true) })
-	waitForRefresh(t, d)
+	waitForError(t, d)
 
 	if d.cli.GetAuthToken() != "old-token" || d.cli.GetRefreshToken() != "old-refresh" {
 		t.Errorf("tokens = %q, %q, want the previous ones", d.cli.GetAuthToken(), d.cli.GetRefreshToken())
@@ -306,8 +324,8 @@ func TestNewLoginDialog_UserLoadFailsRestoresTokens(t *testing.T) {
 	if msgs := d.errorMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], "user unavailable") {
 		t.Errorf("messages = %q", msgs)
 	}
-	if _, persisted := d.calls(); persisted != 0 {
-		t.Error("login config must not be written when the user cannot be loaded")
+	if _, setUser, persisted := d.calls(); setUser != 0 || persisted != 0 {
+		t.Errorf("SetUser calls = %d, PersistLoginConfig calls = %d, want none when the user cannot be loaded", setUser, persisted)
 	}
 	if called.Load() {
 		t.Error("the success callback must not run")
@@ -324,7 +342,7 @@ func TestNewLoginDialog_PersistFailsKeepsSession(t *testing.T) {
 	d.persistErr = errors.New("disk full")
 
 	NewLoginDialog(d)
-	waitForRefresh(t, d)
+	waitForError(t, d)
 
 	if d.cli.GetAuthToken() != "new-token" {
 		t.Errorf("auth token = %q, want the new one", d.cli.GetAuthToken())
@@ -334,5 +352,96 @@ func TestNewLoginDialog_PersistFailsKeepsSession(t *testing.T) {
 	}
 	if n := overlayCount(d); n != 0 {
 		t.Errorf("dialog should be closed, got %d overlays", n)
+	}
+}
+
+func TestNewLoginDialog_CloseWhileLoadingUserCancels(t *testing.T) {
+	fastPolling(t)
+	d := newFakeDelegate(t)
+	loginServer(t, d, tokenAfterPending(0))
+	d.cli.WithAuthToken("old-token")
+	d.cli.SetRefreshToken("old-refresh")
+	d.blockFetch = true
+
+	var called atomic.Bool
+	s := newLoginDialog(d, "Beta", func() { called.Store(true) })
+	eventually(t, func() bool { fetched, _, _ := d.calls(); return fetched == 1 }, "user requested")
+	closeDialog(t, d)
+	waitForPoll(t, s)
+
+	assertSignInDiscarded(t, d, &called)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.fetchCancelled {
+		t.Error("the user request must be cancelled")
+	}
+}
+
+func TestNewLoginDialog_CloseAfterUserLoadedDiscardsSignIn(t *testing.T) {
+	fastPolling(t)
+	d := newFakeDelegate(t)
+	loginServer(t, d, tokenAfterPending(0))
+	d.cli.WithAuthToken("old-token")
+	d.cli.SetRefreshToken("old-refresh")
+	d.onFetch = func(*client.Client) {
+		btn, ok := testutil.Find(d.win.Canvas().Overlays().Top(), func(b *widget.Button) bool { return b.Text == "Close" })
+		if !ok {
+			t.Error("Close button not found")
+			return
+		}
+		test.Tap(btn)
+	}
+
+	var called atomic.Bool
+	s := newLoginDialog(d, "Beta", func() { called.Store(true) })
+	waitForPoll(t, s)
+
+	if fetched, _, _ := d.calls(); fetched != 1 {
+		t.Fatalf("FetchUser calls = %d, want 1", fetched)
+	}
+	assertSignInDiscarded(t, d, &called)
+}
+
+func assertSignInDiscarded(t *testing.T, d *fakeDelegate, called *atomic.Bool) {
+	t.Helper()
+	if d.cli.GetAuthToken() != "old-token" || d.cli.GetRefreshToken() != "old-refresh" {
+		t.Errorf("tokens = %q, %q, want the previous ones", d.cli.GetAuthToken(), d.cli.GetRefreshToken())
+	}
+	if _, setUser, persisted := d.calls(); setUser != 0 || persisted != 0 {
+		t.Errorf("SetUser calls = %d, PersistLoginConfig calls = %d, want none", setUser, persisted)
+	}
+	if n, _ := d.refreshes(); n != 0 {
+		t.Errorf("refreshes = %d, want 0", n)
+	}
+	if errs := d.errorTitles(); len(errs) != 0 {
+		t.Errorf("no error should be shown, got %v", errs)
+	}
+	if called.Load() {
+		t.Error("the success callback must not run")
+	}
+	if n := overlayCount(d); n != 0 {
+		t.Errorf("dialog should be closed, got %d overlays", n)
+	}
+}
+
+func TestNewLoginDialog_KeepsRefreshTokenFromUserResponse(t *testing.T) {
+	fastPolling(t)
+	d := newFakeDelegate(t)
+	loginServer(t, d, tokenAfterPending(0))
+	d.onFetch = func(cli *client.Client) {
+		if cli.GetRefreshToken() != "" {
+			t.Error("the user must be loaded without a refresh token, a refresh would save the session")
+		}
+		cli.SetRefreshToken("newer-refresh")
+	}
+
+	s := newLoginDialog(d, "", nil)
+	waitForPoll(t, s)
+
+	if d.cli.GetAuthToken() != "new-token" || d.cli.GetRefreshToken() != "newer-refresh" {
+		t.Errorf("tokens = %q, %q, want the new token and the newer refresh token", d.cli.GetAuthToken(), d.cli.GetRefreshToken())
+	}
+	if _, setUser, persisted := d.calls(); setUser != 1 || persisted != 1 {
+		t.Errorf("SetUser calls = %d, PersistLoginConfig calls = %d, want 1 and 1", setUser, persisted)
 	}
 }

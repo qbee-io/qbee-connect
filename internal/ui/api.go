@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -53,17 +54,23 @@ const userDataPath = "/api/v2/user?accounts=true"
 
 // GetUser returns data about the authenticated user
 func (app *App) GetUser() (*model.User, error) {
-	var user model.User
+	var user *model.User
 	var err error
 	app.AuthenticatedRequest(func() error {
-		err = app.cli.Call(app.ctx, http.MethodGet, userDataPath, nil, &user)
-		if err != nil {
-			return err
-		}
-		return nil
+		user, err = app.FetchUser(app.ctx, app.cli)
+		return err
 	})
 
 	if err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
+// FetchUser returns data about the user that cli is authenticated as, without changing the session
+func (app *App) FetchUser(ctx context.Context, cli *client.Client) (*model.User, error) {
+	var user model.User
+	if err := cli.Call(ctx, http.MethodGet, userDataPath, nil, &user); err != nil {
 		return nil, err
 	}
 	return &user, nil

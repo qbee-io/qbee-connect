@@ -1,6 +1,7 @@
 package components
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"go.qbee.io/client"
 	"go.qbee.io/connect/internal/apierror"
+	"go.qbee.io/connect/internal/model"
 )
 
 type loginDelegate interface {
@@ -22,7 +24,8 @@ type loginDelegate interface {
 	GetClient() *client.Client
 	DisplayError(string, string)
 	GetContext() context.Context
-	SetLoggedIn() error
+	FetchUser(ctx context.Context, cli *client.Client) (*model.User, error)
+	SetUser(user *model.User)
 	RefreshUI()
 	PersistLoginConfig() error
 }
@@ -43,6 +46,9 @@ type pollSession struct {
 
 	// mu ensures a poll result that arrives after the dialog is closed is discarded.
 	mu sync.Mutex
+
+	// done is closed when the poll goroutine returns.
+	done chan struct{}
 }
 
 // NewLoginDialog starts the OAuth2 device authorization flow and shows the login dialog with the
@@ -56,17 +62,17 @@ func NewAccountLoginDialog(ld loginDelegate, accountName string, onLoggedIn func
 	newLoginDialog(ld, accountName, onLoggedIn)
 }
 
-func newLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) {
+func newLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) *pollSession {
 	deviceAuth, err := ld.GetClient().OAuth2DeviceAuthorizationRequest(ld.GetContext())
 	if err != nil {
 		ld.DisplayError("Authentication Error", fmt.Sprintf("failed to initiate device authorization: %s", apierror.Message(err)))
-		return
+		return nil
 	}
 
 	parsedURL, err := url.Parse(deviceAuth.VerificationURI)
 	if err != nil {
 		ld.DisplayError("Authentication Error", fmt.Sprintf("failed to initiate device authorization: %v", err))
-		return
+		return nil
 	}
 
 	authLink := widget.NewHyperlink(deviceAuth.VerificationURI, parsedURL)
@@ -94,6 +100,7 @@ func newLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) {
 		onLoggedIn: onLoggedIn,
 		ctx:        ctx,
 		cancel:     cancel,
+		done:       make(chan struct{}),
 	}
 
 	s.dialog.SetOnClosed(func() {
@@ -105,7 +112,11 @@ func newLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) {
 	s.dialog.Show()
 
 	go animateLoader(ctx, loaderLabel)
-	go s.poll()
+	go func() {
+		defer close(s.done)
+		s.poll()
+	}()
+	return s
 }
 
 func animateLoader(ctx context.Context, label *widget.Label) {
@@ -185,26 +196,34 @@ func (s *pollSession) fail(err error) {
 
 func (s *pollSession) complete(tokenResponse *client.OAuth2TokenResponse) {
 	cli := s.ld.GetClient()
-	var prevAuth, prevRefresh string
+	// Without a refresh token: the client library saves refreshed tokens to disk by itself.
+	candidate := client.New().
+		WithBaseURL(cli.GetBaseURL()).
+		WithHTTPClient(cli.GetHTTPClient()).
+		WithAuthToken(tokenResponse.AccessToken)
 
-	if !s.accept(func() {
-		prevAuth, prevRefresh = cli.GetAuthToken(), cli.GetRefreshToken()
-		cli.WithAuthToken(tokenResponse.AccessToken)
-		cli.SetRefreshToken(tokenResponse.RefreshToken)
-	}) {
-		return
-	}
-
-	if err := s.ld.SetLoggedIn(); err != nil {
-		cli.WithAuthToken(prevAuth)
-		cli.SetRefreshToken(prevRefresh)
+	user, err := s.ld.FetchUser(s.ctx, candidate)
+	if err != nil {
+		if !s.accept(func() {}) {
+			return
+		}
 		s.finish(func() {
 			s.ld.DisplayError("Authentication Error", fmt.Sprintf("failed to load user data after authentication: %s", apierror.Message(err)))
 		})
 		return
 	}
 
-	persistErr := s.ld.PersistLoginConfig()
+	var persistErr error
+	if !s.accept(func() {
+		cli.WithAuthToken(tokenResponse.AccessToken)
+		// The user response can set a newer refresh token.
+		cli.SetRefreshToken(cmp.Or(candidate.GetRefreshToken(), tokenResponse.RefreshToken))
+		s.ld.SetUser(user)
+		persistErr = s.ld.PersistLoginConfig()
+	}) {
+		return
+	}
+
 	s.finish(func() {
 		if persistErr != nil {
 			s.ld.DisplayError("Authentication Error", fmt.Sprintf("failed to save login configuration: %v", persistErr))

@@ -38,12 +38,17 @@ type fakeDelegate struct {
 	connectShown   []string
 	infoShown      []string
 	searchQueries  []client.InventoryListSearch
-	loggedInCalls  int
+	fetchCalls     int
+	fetchedWith    *client.Client
+	fetchCancelled bool
+	setUserCalls   int
 	persistedCalls int
 	messages       []string
 
-	loggedInErr error
-	persistErr  error
+	fetchErr   error
+	blockFetch bool                 // FetchUser waits until its context is cancelled
+	onFetch    func(*client.Client) // runs inside FetchUser before it returns
+	persistErr error
 }
 
 // newFakeDelegate creates a fake with a temp fyne app, window, store and a
@@ -137,11 +142,32 @@ func (f *fakeDelegate) SetSearchQuery(q client.InventoryListSearch) {
 	f.searchQueries = append(f.searchQueries, q)
 }
 
-func (f *fakeDelegate) SetLoggedIn() error {
+func (f *fakeDelegate) FetchUser(ctx context.Context, cli *client.Client) (*model.User, error) {
+	f.mu.Lock()
+	f.fetchCalls++
+	f.fetchedWith = cli
+	f.mu.Unlock()
+
+	if f.onFetch != nil {
+		f.onFetch(cli)
+	}
+	if f.blockFetch {
+		<-ctx.Done()
+		f.mu.Lock()
+		f.fetchCancelled = true
+		f.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	if f.fetchErr != nil {
+		return nil, f.fetchErr
+	}
+	return &model.User{}, nil
+}
+
+func (f *fakeDelegate) SetUser(*model.User) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.loggedInCalls++
-	return f.loggedInErr
+	f.setUserCalls++
 }
 
 func (f *fakeDelegate) PersistLoginConfig() error {
@@ -163,10 +189,10 @@ func (f *fakeDelegate) errorMessages() []string {
 	return append([]string(nil), f.messages...)
 }
 
-func (f *fakeDelegate) calls() (loggedIn, persisted int) {
+func (f *fakeDelegate) calls() (fetched, setUser, persisted int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.loggedInCalls, f.persistedCalls
+	return f.fetchCalls, f.setUserCalls, f.persistedCalls
 }
 
 func (f *fakeDelegate) refreshes() (load, noLoad int) {

@@ -415,6 +415,12 @@ func (app *App) SetLoggedIn() error {
 		app.user = previous
 		return err
 	}
+	app.SetUser(user)
+	return nil
+}
+
+// SetUser sets the signed-in user and the views that depend on it
+func (app *App) SetUser(user *model.User) {
 	app.user = user
 
 	app.deviceModel.InitDeviceSortKey(user.User.HostName)
@@ -423,8 +429,6 @@ func (app *App) SetLoggedIn() error {
 		app.accountSwitcher.Objects = app.makeAccountSwitcher(user)
 		app.accountSwitcher.Refresh()
 	})
-
-	return nil
 }
 
 func (app *App) makeAccountSwitcher(user *model.User) []fyne.CanvasObject {

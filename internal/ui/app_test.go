@@ -229,6 +229,62 @@ func TestGetUser_Error(t *testing.T) {
 	}
 }
 
+func TestFetchUser_UsesGivenClient(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v2/user", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer candidate" {
+			t.Errorf("user request should use the given client, got %q", r.Header.Get("Authorization"))
+		}
+		writeJSON(t, w, http.StatusOK, testUser("fqhost"))
+	})
+	app := newTestApp(t, mux)
+	cli := client.New().WithBaseURL(app.cli.GetBaseURL()).WithAuthToken("candidate")
+
+	user, err := app.FetchUser(context.Background(), cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.User.ID != "u1" {
+		t.Errorf("unexpected user: %+v", user)
+	}
+	if app.user != nil {
+		t.Error("FetchUser must not set the user")
+	}
+}
+
+func TestFetchUser_UnauthorizedKeepsSession(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v2/user", unauthorized(t))
+	app := newTestApp(t, mux)
+	prev := testUser("fqhost")
+	app.user = prev
+	cli := client.New().WithBaseURL(app.cli.GetBaseURL()).WithAuthToken("candidate")
+
+	if _, err := app.FetchUser(context.Background(), cli); err == nil {
+		t.Fatal("expected an error")
+	}
+	if app.user != prev {
+		t.Error("a 401 for another client must not log out the current user")
+	}
+	if app.cli.GetAuthToken() != "token" {
+		t.Errorf("auth token = %q, want the current one", app.cli.GetAuthToken())
+	}
+}
+
+func TestGetUser_UnauthorizedLogsOut(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v2/user", unauthorized(t))
+	app := newTestApp(t, mux)
+	app.user = testUser("fqhost")
+
+	if _, err := app.GetUser(); err == nil {
+		t.Fatal("expected an error")
+	}
+	if app.user != nil {
+		t.Fatal("a 401 response should log the user out")
+	}
+}
+
 func TestGetDevices_UsesPaginationAndStoresResult(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v2/inventory", func(w http.ResponseWriter, r *http.Request) {
