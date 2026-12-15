@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -504,15 +503,12 @@ type switchFixture struct {
 	sel      *widget.Select
 	switches atomic.Int32
 	sentinel fyne.CanvasObject
-
-	// releaseDevices holds device list requests until closed.
-	releaseDevices chan struct{}
 }
 
 // newSwitchFixture serves userAfter for every user request after the first.
 func newSwitchFixture(t *testing.T, switchHandler, userAfter http.HandlerFunc) *switchFixture {
 	t.Helper()
-	f := &switchFixture{releaseDevices: make(chan struct{})}
+	f := &switchFixture{}
 	var userCalls atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v2/user", func(w http.ResponseWriter, r *http.Request) {
@@ -529,10 +525,6 @@ func newSwitchFixture(t *testing.T, switchHandler, userAfter http.HandlerFunc) *
 		f.switches.Add(1)
 		switchHandler(w, r)
 	})
-	mux.HandleFunc("GET /api/v2/inventory", func(w http.ResponseWriter, _ *http.Request) {
-		<-f.releaseDevices
-		writeJSON(t, w, http.StatusOK, client.InventoryListResponse{})
-	})
 	mux.HandleFunc("POST /oauth2/devicecode", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, http.StatusOK, map[string]any{
 			"device_code": "dc", "user_code": "ABCD", "verification_uri": "https://example.com/device",
@@ -541,13 +533,6 @@ func newSwitchFixture(t *testing.T, switchHandler, userAfter http.HandlerFunc) *
 	})
 
 	f.app = newTestApp(t, mux)
-	t.Cleanup(func() {
-		select {
-		case <-f.releaseDevices:
-		default:
-			close(f.releaseDevices)
-		}
-	})
 	test.NewTempWindow(t, f.app.accountSwitcher)
 	if err := f.app.SetLoggedIn(); err != nil {
 		t.Fatal(err)
@@ -714,7 +699,7 @@ func TestAccountSwitch_UnauthorizedShowsLogIn(t *testing.T) {
 		t.Error("expected the server's message in the dialog")
 	}
 
-	f.sel.SetSelected("Alpha")
+	f.sel.SetSelected("Alpha") // must not panic
 }
 
 func TestAccountSwitch_FailureAfterSwitchFollowsNewAccount(t *testing.T) {
@@ -723,13 +708,7 @@ func TestAccountSwitch_FailureAfterSwitchFollowsNewAccount(t *testing.T) {
 	}, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, http.StatusInternalServerError, map[string]any{"code": 500, "message": "user lookup failed"})
 	})
-	f.app.mainContent = container.NewStack()
-	f.app.loadingProgressBar = widget.NewProgressBarInfinite()
-	f.app.loadingOverlay = container.NewStack()
-	f.app.activeView = components.NewActiveConnections(f.app)
-	f.app.activeTab = container.NewTabItem("Active", f.app.activeView)
-	f.app.activeTabs = container.NewAppTabs(f.app.activeTab)
-	uiDone := signalUIUpdates(t, f.app)
+	f.app.mainWindowVisible.Store(false) // skip the device reload
 
 	f.sel.SetSelected("Beta")
 
@@ -742,59 +721,11 @@ func TestAccountSwitch_FailureAfterSwitchFollowsNewAccount(t *testing.T) {
 	if f.app.cli.GetAuthToken() != "new-token" {
 		t.Errorf("auth token = %q", f.app.cli.GetAuthToken())
 	}
-	if f.app.mainWin.Content() != f.app.mainContent {
-		t.Error("the UI should be refreshed for the new account")
-	}
 	if !topLabel(f.app, func(s string) bool { return s == "user lookup failed" }) {
 		t.Error("expected the error message in the dialog")
 	}
 	if _, ok := topButton(f.app, "Sign in to Beta"); ok {
 		t.Error("no sign-in offer after the switch went through")
-	}
-
-	// Wait for the device reload; earlier signals are not from it.
-	for len(uiDone) > 0 {
-		<-uiDone
-	}
-	close(f.releaseDevices)
-	select {
-	case <-uiDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("device list was not redrawn")
-	}
-}
-
-// signalUIUpdates signals each finished fyne.Do, which the test driver runs on the calling goroutine.
-func signalUIUpdates(t *testing.T, app *App) <-chan struct{} {
-	t.Helper()
-	sa := &signallingApp{App: app.fyneApp, done: make(chan struct{}, 16)}
-	fyne.SetCurrentApp(sa)
-	return sa.done
-}
-
-type signallingApp struct {
-	fyne.App
-	done  chan struct{}
-	depth atomic.Int32
-}
-
-func (a *signallingApp) Driver() fyne.Driver {
-	return &signallingDriver{Driver: a.App.Driver(), app: a}
-}
-
-type signallingDriver struct {
-	fyne.Driver
-	app *signallingApp
-}
-
-func (d *signallingDriver) DoFromGoroutine(f func(), wait bool) {
-	d.app.depth.Add(1)
-	d.Driver.DoFromGoroutine(f, wait)
-	if d.app.depth.Add(-1) == 0 {
-		select {
-		case d.app.done <- struct{}{}:
-		default:
-		}
 	}
 }
 

@@ -163,6 +163,12 @@ func (f *fakeDelegate) errorMessages() []string {
 	return append([]string(nil), f.messages...)
 }
 
+func (f *fakeDelegate) calls() (loggedIn, persisted int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loggedInCalls, f.persistedCalls
+}
+
 func (f *fakeDelegate) refreshes() (load, noLoad int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

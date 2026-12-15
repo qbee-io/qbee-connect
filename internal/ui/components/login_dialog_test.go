@@ -3,6 +3,7 @@ package components
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -51,12 +52,6 @@ func tokenAfterPending(pending int32) http.HandlerFunc {
 	}
 }
 
-func (f *fakeDelegate) calls() (loggedIn, persisted int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.loggedInCalls, f.persistedCalls
-}
-
 func waitForRefresh(t *testing.T, d *fakeDelegate) {
 	t.Helper()
 	eventually(t, func() bool { n, _ := d.refreshes(); return n > 0 }, "UI refreshed")
@@ -64,6 +59,15 @@ func waitForRefresh(t *testing.T, d *fakeDelegate) {
 
 func overlayCount(d *fakeDelegate) int {
 	return len(d.win.Canvas().Overlays().List())
+}
+
+func closeDialog(t *testing.T, d *fakeDelegate) {
+	t.Helper()
+	btn, ok := testutil.Find(d.win.Canvas().Overlays().Top(), func(b *widget.Button) bool { return b.Text == "Close" })
+	if !ok {
+		t.Fatal("Close button not found")
+	}
+	test.Tap(btn)
 }
 
 func TestNewLoginDialog_DeviceAuthorizationFails(t *testing.T) {
@@ -168,15 +172,6 @@ func TestNewLoginDialog_NoHintWithoutAccount(t *testing.T) {
 	closeDialog(t, d)
 }
 
-func closeDialog(t *testing.T, d *fakeDelegate) {
-	t.Helper()
-	btn, ok := testutil.Find(d.win.Canvas().Overlays().Top(), func(b *widget.Button) bool { return b.Text == "Close" })
-	if !ok {
-		t.Fatal("Close button not found")
-	}
-	test.Tap(btn)
-}
-
 func TestNewLoginDialog_Failures(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -245,29 +240,25 @@ func TestNewLoginDialog_CodeExpiresWhileWaiting(t *testing.T) {
 	}
 }
 
-func TestNewLoginDialog_CloseDiscardsPendingResult(t *testing.T) {
+func TestNewLoginDialog_CloseCancelsSignIn(t *testing.T) {
 	fastPolling(t)
 	d := newFakeDelegate(t)
-	requested := make(chan struct{}, 1)
-	release := make(chan struct{})
-	token := tokenAfterPending(0)
-	loginServer(t, d, func(w http.ResponseWriter, r *http.Request) {
+	var requested, cancelled atomic.Bool
+	loginServer(t, d, func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the server notices a cancelled request only after the body is read
+		requested.Store(true)
 		select {
-		case requested <- struct{}{}:
-		default:
+		case <-r.Context().Done():
+			cancelled.Store(true)
+		case <-t.Context().Done():
 		}
-		<-release
-		token(w, r)
 	})
-	t.Cleanup(func() { close(release) })
 	d.cli.WithAuthToken("old-token")
 
 	NewLoginDialog(d)
-	<-requested
+	eventually(t, requested.Load, "token requested")
 	closeDialog(t, d)
-
-	// Give the poll goroutine time to act on a result it must discard.
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, cancelled.Load, "token request cancelled")
 
 	if d.cli.GetAuthToken() != "old-token" {
 		t.Errorf("auth token = %q, want the old one", d.cli.GetAuthToken())
