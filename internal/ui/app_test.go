@@ -798,12 +798,13 @@ func TestSwitchAccount_PersistFailureStillLoadsUser(t *testing.T) {
 	app := newTestApp(t, mux)
 	app.user = testUser("fqhost")
 
-	// The config directory cannot be created when HOME is a file.
+	// The config directory cannot be created when the home directory is a file.
 	home := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(home, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	if err := app.SwitchAccount("acc-2"); err == nil {
 		t.Fatal("expected the persist error")
