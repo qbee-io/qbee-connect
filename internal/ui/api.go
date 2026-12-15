@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"go.qbee.io/client"
+	"go.qbee.io/connect/internal/apierror"
 	"go.qbee.io/connect/internal/model"
 )
 
@@ -110,17 +112,20 @@ func (app *App) SwitchAccount(accountID string) error {
 
 	app.cli.WithAuthToken(session.AuthToken)
 
-	if err := app.PersistLoginConfig(); err != nil {
-		return err
+	// The previous session is already gone, even if a later step fails.
+	if app.user != nil {
+		app.user.User.AccountID = accountID
 	}
+
+	persistErr := app.PersistLoginConfig()
 
 	user, err := app.GetUser()
 	if err != nil {
-		return err
+		return errors.Join(persistErr, err)
 	}
 	app.user = user
 
-	return nil
+	return persistErr
 }
 
 // AuthenticatedRequest wraps an API call to handle 401 errors globally.
@@ -132,18 +137,8 @@ func (app *App) AuthenticatedRequest(apiCall func() error) {
 	if err == nil {
 		return
 	}
-	isUnauthorized := false
-	clientError, ok := err.(client.Error)
-	if ok {
-		if code, exists := clientError["code"]; exists {
-			if code.(float64) == http.StatusUnauthorized {
-				isUnauthorized = true
-			}
-		}
-	}
-
 	// 4. If 401, trigger the Login Dialog
-	if isUnauthorized {
+	if apierror.StatusCode(err) == http.StatusUnauthorized {
 		app.SetLoggedOut()
 	}
 }

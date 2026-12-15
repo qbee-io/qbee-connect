@@ -40,6 +40,10 @@ type fakeDelegate struct {
 	searchQueries  []client.InventoryListSearch
 	loggedInCalls  int
 	persistedCalls int
+	messages       []string
+
+	loggedInErr error
+	persistErr  error
 }
 
 // newFakeDelegate creates a fake with a temp fyne app, window, store and a
@@ -108,10 +112,11 @@ func (f *fakeDelegate) RefreshUINoLoad() {
 	f.noLoadCount++
 }
 
-func (f *fakeDelegate) DisplayError(title, _ string) {
+func (f *fakeDelegate) DisplayError(title, content string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.errors = append(f.errors, title)
+	f.messages = append(f.messages, content)
 }
 
 func (f *fakeDelegate) ShowConnectDialog(item *client.InventoryListItem) {
@@ -136,20 +141,26 @@ func (f *fakeDelegate) SetLoggedIn() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.loggedInCalls++
-	return nil
+	return f.loggedInErr
 }
 
 func (f *fakeDelegate) PersistLoginConfig() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.persistedCalls++
-	return nil
+	return f.persistErr
 }
 
 func (f *fakeDelegate) errorTitles() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.errors...)
+}
+
+func (f *fakeDelegate) errorMessages() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.messages...)
 }
 
 func (f *fakeDelegate) refreshes() (load, noLoad int) {

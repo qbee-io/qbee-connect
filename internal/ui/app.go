@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"log"
+	"net/http"
 	"runtime"
 	"sort"
 	"sync/atomic"
@@ -15,12 +16,14 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"go.qbee.io/client"
+	"go.qbee.io/connect/internal/apierror"
 	"go.qbee.io/connect/internal/config"
 	"go.qbee.io/connect/internal/model"
 	"go.qbee.io/connect/internal/service"
@@ -406,16 +409,26 @@ func (app *App) SetLoggedOut() {
 
 // SetLoggedIn sets the user data after successful login
 func (app *App) SetLoggedIn() error {
+	previous := app.user
 	user, err := app.GetUser()
 	if err != nil {
+		app.user = previous
 		return err
 	}
 	app.user = user
 
 	app.deviceModel.InitDeviceSortKey(user.User.HostName)
 
-	if len(app.user.Accounts) < 2 {
-		// No account switcher needed
+	fyne.Do(func() {
+		app.accountSwitcher.Objects = app.makeAccountSwitcher(user)
+		app.accountSwitcher.Refresh()
+	})
+
+	return nil
+}
+
+func (app *App) makeAccountSwitcher(user *model.User) []fyne.CanvasObject {
+	if len(user.Accounts) < 2 {
 		return nil
 	}
 
@@ -423,7 +436,7 @@ func (app *App) SetLoggedIn() error {
 	accountSelector := make([]string, 0)
 
 	defaultAccount := ""
-	for _, acc := range app.user.Accounts {
+	for _, acc := range user.Accounts {
 		accountSelector = append(accountSelector, acc.Name)
 		accountMap[acc.Name] = acc.ID
 		if user.User.AccountID == acc.ID {
@@ -433,7 +446,9 @@ func (app *App) SetLoggedIn() error {
 
 	sort.Strings(accountSelector)
 
-	accountSwitchSelect := widget.NewSelect(accountSelector, func(selected string) {
+	accountSwitchSelect := widget.NewSelect(accountSelector, nil)
+	accountSwitchSelect.SetSelected(defaultAccount)
+	accountSwitchSelect.OnChanged = func(selected string) {
 		if selected == "" {
 			return
 		}
@@ -444,37 +459,103 @@ func (app *App) SetLoggedIn() error {
 			return
 		}
 
-		if id == app.user.User.AccountID {
+		if app.user == nil {
+			app.RefreshUI()
+			return
+		}
+
+		previousID := app.user.User.AccountID
+		if id == previousID {
 			// No change
 			return
 		}
 
 		if err := app.SwitchAccount(id); err != nil {
-			app.DisplayError("Account Switch Error", err.Error())
+			app.handleSwitchError(accountSwitchSelect, previousID, id, selected, err)
 			return
 		}
-
-		user, err := app.GetUser()
-		if err != nil {
-			app.DisplayError("Account Switch Error", "Failed to load user data: "+err.Error())
-			return
-		}
-		app.user = user
 
 		app.RefreshUI()
-	})
+	}
 
-	accountSwitchSelect.SetSelected(defaultAccount)
-
-	app.accountSwitcher.Objects = []fyne.CanvasObject{
+	return []fyne.CanvasObject{
 		widget.NewLabel("Account:"),
 		accountSwitchSelect,
 	}
-	fyne.Do(func() {
-		app.accountSwitcher.Refresh()
-	})
+}
 
-	return nil
+func (app *App) handleSwitchError(sel *widget.Select, previousID, wantedID, wantedName string, err error) {
+	msg := apierror.Message(err)
+
+	if app.user == nil {
+		app.RefreshUI()
+		app.showMessage("Account Switch Error", msg)
+		return
+	}
+
+	currentID := app.user.User.AccountID
+	// Names are not unique, so the callback could start another switch.
+	onChanged := sel.OnChanged
+	sel.OnChanged = nil
+	sel.SetSelected(app.accountName(currentID))
+	sel.OnChanged = onChanged
+
+	if currentID != previousID {
+		// The switch went through but a later step failed.
+		app.RefreshUI()
+		app.showMessage("Account Switch Error", msg)
+		return
+	}
+
+	if apierror.StatusCode(err) != http.StatusForbidden {
+		app.showMessage("Account Switch Error", msg)
+		return
+	}
+
+	d := dialog.NewCustomConfirm("Account Switch Refused", "Sign in to "+wantedName, "Cancel",
+		wrappedLabel(msg),
+		func(signIn bool) {
+			if !signIn {
+				return
+			}
+			components.NewAccountLoginDialog(app, wantedName, func() {
+				app.checkSignedInAccount(wantedID, wantedName)
+			})
+		}, app.mainWin)
+	d.Resize(fyne.NewSize(450, 200))
+	d.Show()
+}
+
+func (app *App) checkSignedInAccount(wantedID, wantedName string) {
+	if app.user == nil || app.user.User.AccountID == wantedID {
+		return
+	}
+	app.showMessage("Signed In to Another Account", fmt.Sprintf(
+		"You are signed in to %s, not %s. To use %s, switch to it in your browser first, then select it here again.",
+		app.accountName(app.user.User.AccountID), wantedName, wantedName))
+}
+
+func (app *App) accountName(id string) string {
+	if app.user != nil {
+		for _, acc := range app.user.Accounts {
+			if acc.ID == id {
+				return acc.Name
+			}
+		}
+	}
+	return id
+}
+
+func (app *App) showMessage(title, msg string) {
+	d := dialog.NewCustom(title, "OK", wrappedLabel(msg), app.mainWin)
+	d.Resize(fyne.NewSize(450, 200))
+	d.Show()
+}
+
+func wrappedLabel(text string) *widget.Label {
+	label := widget.NewLabel(text)
+	label.Wrapping = fyne.TextWrapWord
+	return label
 }
 
 const deviceNameAttribute = "device_name"

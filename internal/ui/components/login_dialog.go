@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -13,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 	"go.qbee.io/client"
+	"go.qbee.io/connect/internal/apierror"
 )
 
 type loginDelegate interface {
@@ -25,19 +27,39 @@ type loginDelegate interface {
 	PersistLoginConfig() error
 }
 
-type pollData struct {
-	deviceAuth *client.OAuth2DeviceAuthorizationResponse
-	stopped    bool
-}
+var minPollInterval = time.Second
 
-var authErr error
+var errDeviceCodeExpired = errors.New("device code has expired")
+
+type pollSession struct {
+	ld         loginDelegate
+	deviceAuth *client.OAuth2DeviceAuthorizationResponse
+	interval   time.Duration
+	dialog     dialog.Dialog
+	onLoggedIn func()
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// mu ensures a poll result that arrives after the dialog is closed is discarded.
+	mu sync.Mutex
+}
 
 // NewLoginDialog starts the OAuth2 device authorization flow and shows the login dialog with the
 // verification link and user code
 func NewLoginDialog(ld loginDelegate) {
+	newLoginDialog(ld, "", nil)
+}
+
+// NewAccountLoginDialog is NewLoginDialog with a hint to pick accountName in the browser.
+func NewAccountLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) {
+	newLoginDialog(ld, accountName, onLoggedIn)
+}
+
+func newLoginDialog(ld loginDelegate, accountName string, onLoggedIn func()) {
 	deviceAuth, err := ld.GetClient().OAuth2DeviceAuthorizationRequest(ld.GetContext())
 	if err != nil {
-		ld.DisplayError("Authentication Error", fmt.Sprintf("failed to initiate device authorization: %v", err))
+		ld.DisplayError("Authentication Error", fmt.Sprintf("failed to initiate device authorization: %s", apierror.Message(err)))
 		return
 	}
 
@@ -49,104 +71,154 @@ func NewLoginDialog(ld loginDelegate) {
 
 	authLink := widget.NewHyperlink(deviceAuth.VerificationURI, parsedURL)
 	codeLabel := widget.NewLabel(fmt.Sprintf("User Code: %s", deviceAuth.UserCode))
-	loaderLabel := widget.NewLabel("")
+	loaderLabel := widget.NewLabel("Waiting for authentication")
 
-	// tick loader
+	content := container.NewVBox(widget.NewLabel("Click the link to log in:"))
+	if accountName != "" {
+		hint := widget.NewLabel(fmt.Sprintf(
+			"The sign-in uses the account that is active in your browser. Switch to %s there before you approve.",
+			accountName))
+		hint.Wrapping = fyne.TextWrapWord
+		content.Add(hint)
+	}
+	content.Add(authLink)
+	content.Add(codeLabel)
+	content.Add(loaderLabel)
 
-	content := container.NewVBox(
-		widget.NewLabel("Click the link to log in:"),
-		authLink,
-		codeLabel,
-		loaderLabel,
-	)
-
-	loginDialog := dialog.NewCustom("Authentication Required", "Close", content, ld.GetWindow())
-
-	pollData := &pollData{
-		stopped:    false,
+	ctx, cancel := context.WithCancel(ld.GetContext())
+	s := &pollSession{
+		ld:         ld,
 		deviceAuth: deviceAuth,
+		interval:   max(time.Duration(deviceAuth.Interval)*time.Second, minPollInterval),
+		dialog:     dialog.NewCustom("Authentication Required", "Close", content, ld.GetWindow()),
+		onLoggedIn: onLoggedIn,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 
-	go func() {
-		iter := 0
-		for !pollData.stopped {
-			iter++
+	s.dialog.SetOnClosed(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.cancel()
+	})
+	s.dialog.Resize(fyne.NewSize(500, 400))
+	s.dialog.Show()
 
-			fyne.Do(func() {
-				loaderLabel.SetText(fmt.Sprintf("Waiting for authentication%s", strings.Repeat(".", iter%4)))
-			})
+	go animateLoader(ctx, loaderLabel)
+	go s.poll()
+}
 
-			time.Sleep(250 * time.Millisecond)
+func animateLoader(ctx context.Context, label *widget.Label) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for iter := 1; ; iter++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-	}()
+		text := fmt.Sprintf("Waiting for authentication%s", strings.Repeat(".", iter%4))
+		fyne.Do(func() { label.SetText(text) })
+	}
+}
 
-	err = pollForToken(ld, loginDialog, pollData)
-	if err != nil {
-		ld.DisplayError("Authentication Error", fmt.Sprintf("failed to obtain token: %v", err))
+func (s *pollSession) accept(apply func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
+	apply()
+	return true
+}
+
+func (s *pollSession) poll() {
+	expiresAt := time.Now().Add(time.Duration(s.deviceAuth.ExpiresIn) * time.Second)
+	timer := time.NewTimer(s.interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		if !time.Now().Before(expiresAt) {
+			s.fail(errDeviceCodeExpired)
+			return
+		}
+
+		tokenResponse, err := s.ld.GetClient().OAuth2GetTokenForDeviceCode(s.ctx, s.deviceAuth.DeviceCode)
+		if errors.Is(err, client.ErrOAuth2AuthorizationPending) {
+			timer.Reset(s.interval)
+			continue
+		}
+		if err != nil {
+			s.fail(err)
+			return
+		}
+		s.complete(tokenResponse)
+		return
+	}
+}
+
+func (s *pollSession) fail(err error) {
+	var msg string
+	switch {
+	case errors.Is(err, client.ErrOAuth2BadVerificationCode):
+		msg = "invalid verification code provided"
+	case errors.Is(err, client.ErrOAuth2AuthorizationDeclined):
+		msg = "authorization was declined by the user"
+	case errors.Is(err, client.ErrOAuth2ExpiredToken), errors.Is(err, errDeviceCodeExpired):
+		msg = errDeviceCodeExpired.Error()
+	default:
+		msg = apierror.Message(err)
+	}
+
+	if !s.accept(func() {}) {
+		return
+	}
+	s.finish(func() { s.ld.DisplayError("Authentication Error", msg) })
+}
+
+func (s *pollSession) complete(tokenResponse *client.OAuth2TokenResponse) {
+	cli := s.ld.GetClient()
+	var prevAuth, prevRefresh string
+
+	if !s.accept(func() {
+		prevAuth, prevRefresh = cli.GetAuthToken(), cli.GetRefreshToken()
+		cli.WithAuthToken(tokenResponse.AccessToken)
+		cli.SetRefreshToken(tokenResponse.RefreshToken)
+	}) {
 		return
 	}
 
-	loginDialog.SetOnClosed(func() {
-		pollData.stopped = true
-	})
+	if err := s.ld.SetLoggedIn(); err != nil {
+		cli.WithAuthToken(prevAuth)
+		cli.SetRefreshToken(prevRefresh)
+		s.finish(func() {
+			s.ld.DisplayError("Authentication Error", fmt.Sprintf("failed to load user data after authentication: %s", apierror.Message(err)))
+		})
+		return
+	}
 
-	loginDialog.Resize(fyne.NewSize(500, 400))
-	loginDialog.Show()
+	persistErr := s.ld.PersistLoginConfig()
+	s.finish(func() {
+		if persistErr != nil {
+			s.ld.DisplayError("Authentication Error", fmt.Sprintf("failed to save login configuration: %v", persistErr))
+		}
+		if s.onLoggedIn != nil {
+			s.onLoggedIn()
+		}
+	})
 }
 
-func pollForToken(ld loginDelegate, loginDialog dialog.Dialog, pollData *pollData) error {
-
-	go func() {
-
-		expirationTime := time.Now().Add(time.Duration(pollData.deviceAuth.ExpiresIn) * time.Second)
-		pollingDuration := time.Duration(pollData.deviceAuth.Interval) * time.Second
-		for time.Now().Before(expirationTime) && !pollData.stopped {
-
-			time.Sleep(pollingDuration)
-			tokenResponse, err := ld.GetClient().OAuth2GetTokenForDeviceCode(ld.GetContext(), pollData.deviceAuth.DeviceCode)
-
-			if errors.Is(err, client.ErrOAuth2AuthorizationPending) {
-				continue
-			}
-
-			switch err {
-			case nil:
-				ld.GetClient().WithAuthToken(tokenResponse.AccessToken)
-				ld.GetClient().SetRefreshToken(tokenResponse.RefreshToken)
-
-				if err := ld.SetLoggedIn(); err != nil {
-					authErr = fmt.Errorf("failed to load user data after authentication: %v", err)
-					return
-				}
-
-				if err := ld.PersistLoginConfig(); err != nil {
-					ld.DisplayError("Authentication Error", fmt.Sprintf("failed to save login configuration: %v", err))
-					return
-				}
-				authErr = nil
-
-			case client.ErrOAuth2BadVerificationCode:
-				authErr = fmt.Errorf("invalid verification code provided")
-			case client.ErrOAuth2AuthorizationDeclined:
-				authErr = fmt.Errorf("authorization was declined by the user")
-			case client.ErrOAuth2AuthorizationDeclined:
-				authErr = fmt.Errorf("authorization was declined by the user")
-			case client.ErrOAuth2ExpiredToken:
-				authErr = fmt.Errorf("device code has expired")
-			default:
-				authErr = fmt.Errorf("error during authentication: %v", err)
-			}
-
-			fyne.Do(func() {
-				if authErr != nil {
-					ld.DisplayError("Authentication Error", authErr.Error())
-				}
-				loginDialog.Hide()
-				ld.RefreshUI()
-			})
-
-			return
-		}
-	}()
-	return nil
+func (s *pollSession) finish(report func()) {
+	fyne.Do(func() {
+		s.dialog.Hide()
+		s.ld.RefreshUI()
+		report()
+	})
 }

@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -494,5 +496,393 @@ func TestShowDialogs_WithPreferences(t *testing.T) {
 	}
 	if !strings.Contains(test.RenderToMarkup(app.mainWin.Canvas()), "ssh -p 2222 admin@127.0.0.1") {
 		t.Error("info dialog should render the ssh command with the default user")
+	}
+}
+
+type switchFixture struct {
+	app      *App
+	sel      *widget.Select
+	switches atomic.Int32
+	sentinel fyne.CanvasObject
+
+	// releaseDevices holds device list requests until closed.
+	releaseDevices chan struct{}
+}
+
+// newSwitchFixture serves userAfter for every user request after the first.
+func newSwitchFixture(t *testing.T, switchHandler, userAfter http.HandlerFunc) *switchFixture {
+	t.Helper()
+	f := &switchFixture{releaseDevices: make(chan struct{})}
+	var userCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v2/user", func(w http.ResponseWriter, r *http.Request) {
+		if userCalls.Add(1) > 1 && userAfter != nil {
+			userAfter(w, r)
+			return
+		}
+		writeJSON(t, w, http.StatusOK, testUser("fqhost",
+			model.Account{ID: "acc-1", Name: "Alpha"},
+			model.Account{ID: "acc-2", Name: "Beta"},
+		))
+	})
+	mux.HandleFunc("POST /api/v2/switch-account", func(w http.ResponseWriter, r *http.Request) {
+		f.switches.Add(1)
+		switchHandler(w, r)
+	})
+	mux.HandleFunc("GET /api/v2/inventory", func(w http.ResponseWriter, _ *http.Request) {
+		<-f.releaseDevices
+		writeJSON(t, w, http.StatusOK, client.InventoryListResponse{})
+	})
+	mux.HandleFunc("POST /oauth2/devicecode", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{
+			"device_code": "dc", "user_code": "ABCD", "verification_uri": "https://example.com/device",
+			"expires_in": 600, "interval": 60,
+		})
+	})
+
+	f.app = newTestApp(t, mux)
+	t.Cleanup(func() {
+		select {
+		case <-f.releaseDevices:
+		default:
+			close(f.releaseDevices)
+		}
+	})
+	test.NewTempWindow(t, f.app.accountSwitcher)
+	if err := f.app.SetLoggedIn(); err != nil {
+		t.Fatal(err)
+	}
+	sel, ok := testutil.Find[*widget.Select](f.app.accountSwitcher, nil)
+	if !ok {
+		t.Fatal("account selector not found")
+	}
+	f.sel = sel
+	f.app.store.SetActive("dev-1", &service.DeviceConnections{})
+
+	// RefreshUI replaces the sentinel.
+	f.app.mainWindowVisible.Store(true)
+	f.sentinel = widget.NewLabel("sentinel")
+	f.app.mainWin.SetContent(f.sentinel)
+	return f
+}
+
+func (f *switchFixture) assertUnchanged(t *testing.T) {
+	t.Helper()
+	if f.sel.Selected != "Alpha" {
+		t.Errorf("selected = %q, want the current account", f.sel.Selected)
+	}
+	if f.app.user == nil || f.app.user.User.AccountID != "acc-1" {
+		t.Errorf("user = %+v, want account acc-1", f.app.user)
+	}
+	if f.app.cli.GetAuthToken() != "token" {
+		t.Errorf("auth token = %q, want the old one", f.app.cli.GetAuthToken())
+	}
+	if _, ok := f.app.store.GetActive("dev-1"); !ok {
+		t.Error("open tunnels must stay")
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".qbee", "qbee-cli.json")); !os.IsNotExist(err) {
+		t.Errorf("login config must not be written (%v)", err)
+	}
+	if f.app.mainWin.Content() != f.sentinel {
+		t.Error("the UI must not be refreshed")
+	}
+	if n := f.switches.Load(); n != 1 {
+		t.Errorf("switch requests = %d, want 1", n)
+	}
+}
+
+func topButton(app *App, text string) (*widget.Button, bool) {
+	top := app.mainWin.Canvas().Overlays().Top()
+	if top == nil {
+		return nil, false
+	}
+	return testutil.Find(top, func(b *widget.Button) bool { return b.Text == text })
+}
+
+func topLabel(app *App, match func(string) bool) bool {
+	top := app.mainWin.Canvas().Overlays().Top()
+	if top == nil {
+		return false
+	}
+	_, ok := testutil.Find(top, func(l *widget.Label) bool { return match(l.Text) })
+	return ok
+}
+
+func TestAccountSwitch_RefusedOffersSignIn(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"error": map[string]any{"code": 403, "message": "second factor required"}})
+	}, nil)
+
+	f.sel.SetSelected("Beta")
+
+	f.assertUnchanged(t)
+	if !topLabel(f.app, func(s string) bool { return s == "second factor required" }) {
+		t.Error("expected the server's message in the dialog")
+	}
+	if _, ok := topButton(f.app, "Sign in to Beta"); !ok {
+		t.Error("expected a sign-in offer for Beta")
+	}
+	cancel, ok := topButton(f.app, "Cancel")
+	if !ok {
+		t.Fatal("expected a Cancel button")
+	}
+
+	test.Tap(cancel)
+
+	f.assertUnchanged(t)
+	if n := len(f.app.mainWin.Canvas().Overlays().List()); n != 0 {
+		t.Errorf("dialog should be closed, got %d overlays", n)
+	}
+}
+
+func TestAccountSwitch_RefusedWithDuplicateNamesDoesNotSwitchAgain(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"code": 403, "message": "second factor required"})
+	}, nil)
+	f.app.user.Accounts = append(f.app.user.Accounts, model.Account{ID: "acc-3", Name: "Alpha"})
+	f.sel = f.app.makeAccountSwitcher(f.app.user)[1].(*widget.Select)
+	// Without a bound a regression would overflow the stack.
+	onChanged := f.sel.OnChanged
+	f.sel.OnChanged = func(s string) {
+		if f.switches.Load() < 5 {
+			onChanged(s)
+		}
+	}
+
+	f.sel.SetSelected("Beta")
+
+	f.assertUnchanged(t)
+	if f.sel.OnChanged == nil {
+		t.Error("the selector must keep working after a refused switch")
+	}
+}
+
+func TestAccountSwitch_RefusedSignInOpensAccountLogin(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"code": 403, "message": "second factor required"})
+	}, nil)
+
+	f.sel.SetSelected("Beta")
+	signIn, ok := topButton(f.app, "Sign in to Beta")
+	if !ok {
+		t.Fatal("expected a sign-in offer for Beta")
+	}
+	test.Tap(signIn)
+
+	if !topLabel(f.app, func(s string) bool { return strings.Contains(s, "Switch to Beta there") }) {
+		t.Error("expected the login dialog with the hint for Beta")
+	}
+	closeBtn, ok := topButton(f.app, "Close")
+	if !ok {
+		t.Fatal("Close button not found")
+	}
+	test.Tap(closeBtn)
+
+	f.assertUnchanged(t)
+}
+
+func TestAccountSwitch_OtherErrorHasNoSignInOffer(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": 500, "message": "try again later"}})
+	}, nil)
+
+	f.sel.SetSelected("Beta")
+
+	f.assertUnchanged(t)
+	if !topLabel(f.app, func(s string) bool { return s == "try again later" }) {
+		t.Error("expected the server's message in the dialog")
+	}
+	if _, ok := topButton(f.app, "Sign in to Beta"); ok {
+		t.Error("only a 403 offers a sign-in")
+	}
+}
+
+func TestAccountSwitch_UnauthorizedShowsLogIn(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusUnauthorized, map[string]any{"code": 401, "message": "user is inactive"})
+	}, nil)
+
+	f.sel.SetSelected("Beta")
+
+	if f.app.user != nil {
+		t.Fatal("a 401 should end the session")
+	}
+	if _, ok := testutil.Find(f.app.mainWin.Content(), func(b *widgets.ButtonPointer) bool { return b.Text == "Log In" }); !ok {
+		t.Error("expected the Log In view")
+	}
+	if !topLabel(f.app, func(s string) bool { return s == "user is inactive" }) {
+		t.Error("expected the server's message in the dialog")
+	}
+
+	f.sel.SetSelected("Alpha")
+}
+
+func TestAccountSwitch_FailureAfterSwitchFollowsNewAccount(t *testing.T) {
+	f := newSwitchFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]string{"token": "new-token"})
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusInternalServerError, map[string]any{"code": 500, "message": "user lookup failed"})
+	})
+	f.app.mainContent = container.NewStack()
+	f.app.loadingProgressBar = widget.NewProgressBarInfinite()
+	f.app.loadingOverlay = container.NewStack()
+	f.app.activeView = components.NewActiveConnections(f.app)
+	f.app.activeTab = container.NewTabItem("Active", f.app.activeView)
+	f.app.activeTabs = container.NewAppTabs(f.app.activeTab)
+	uiDone := signalUIUpdates(t, f.app)
+
+	f.sel.SetSelected("Beta")
+
+	if f.sel.Selected != "Beta" {
+		t.Errorf("selected = %q, want the account the session moved to", f.sel.Selected)
+	}
+	if f.app.user == nil || f.app.user.User.AccountID != "acc-2" {
+		t.Errorf("user = %+v, want account acc-2", f.app.user)
+	}
+	if f.app.cli.GetAuthToken() != "new-token" {
+		t.Errorf("auth token = %q", f.app.cli.GetAuthToken())
+	}
+	if f.app.mainWin.Content() != f.app.mainContent {
+		t.Error("the UI should be refreshed for the new account")
+	}
+	if !topLabel(f.app, func(s string) bool { return s == "user lookup failed" }) {
+		t.Error("expected the error message in the dialog")
+	}
+	if _, ok := topButton(f.app, "Sign in to Beta"); ok {
+		t.Error("no sign-in offer after the switch went through")
+	}
+
+	// Wait for the device reload; earlier signals are not from it.
+	for len(uiDone) > 0 {
+		<-uiDone
+	}
+	close(f.releaseDevices)
+	select {
+	case <-uiDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("device list was not redrawn")
+	}
+}
+
+// signalUIUpdates signals each finished fyne.Do, which the test driver runs on the calling goroutine.
+func signalUIUpdates(t *testing.T, app *App) <-chan struct{} {
+	t.Helper()
+	sa := &signallingApp{App: app.fyneApp, done: make(chan struct{}, 16)}
+	fyne.SetCurrentApp(sa)
+	return sa.done
+}
+
+type signallingApp struct {
+	fyne.App
+	done  chan struct{}
+	depth atomic.Int32
+}
+
+func (a *signallingApp) Driver() fyne.Driver {
+	return &signallingDriver{Driver: a.App.Driver(), app: a}
+}
+
+type signallingDriver struct {
+	fyne.Driver
+	app *signallingApp
+}
+
+func (d *signallingDriver) DoFromGoroutine(f func(), wait bool) {
+	d.app.depth.Add(1)
+	d.Driver.DoFromGoroutine(f, wait)
+	if d.app.depth.Add(-1) == 0 {
+		select {
+		case d.app.done <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestSwitchAccount_PersistFailureStillLoadsUser(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v2/switch-account", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]string{"token": "new-token"})
+	})
+	mux.HandleFunc("GET /api/v2/user", func(w http.ResponseWriter, _ *http.Request) {
+		u := testUser("fqhost")
+		u.User.AccountID = "acc-2"
+		writeJSON(t, w, http.StatusOK, u)
+	})
+	app := newTestApp(t, mux)
+	app.user = testUser("fqhost")
+
+	// The config directory cannot be created when HOME is a file.
+	home := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(home, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+
+	if err := app.SwitchAccount("acc-2"); err == nil {
+		t.Fatal("expected the persist error")
+	}
+	if app.user == nil || app.user.User.AccountID != "acc-2" {
+		t.Errorf("user = %+v, want account acc-2", app.user)
+	}
+}
+
+func TestSetLoggedIn_ClearsStaleSwitcher(t *testing.T) {
+	var single atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v2/user", func(w http.ResponseWriter, _ *http.Request) {
+		accounts := []model.Account{{ID: "acc-1", Name: "Alpha"}, {ID: "acc-2", Name: "Beta"}}
+		if single.Load() {
+			accounts = accounts[:1]
+		}
+		writeJSON(t, w, http.StatusOK, testUser("fqhost", accounts...))
+	})
+	app := newTestApp(t, mux)
+	test.NewTempWindow(t, app.accountSwitcher)
+
+	if err := app.SetLoggedIn(); err != nil {
+		t.Fatal(err)
+	}
+	if len(app.accountSwitcher.Objects) == 0 {
+		t.Fatal("expected the account switcher")
+	}
+
+	single.Store(true)
+	if err := app.SetLoggedIn(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(app.accountSwitcher.Objects); n != 0 {
+		t.Errorf("account switcher should be cleared, has %d objects", n)
+	}
+}
+
+func TestSetLoggedIn_ErrorKeepsPreviousUser(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v2/user", unauthorized(t))
+	app := newTestApp(t, mux)
+	prev := testUser("fqhost")
+	app.user = prev
+
+	if err := app.SetLoggedIn(); err == nil {
+		t.Fatal("expected an error")
+	}
+	if app.user != prev {
+		t.Error("the previous user must be kept")
+	}
+}
+
+func TestCheckSignedInAccount(t *testing.T) {
+	app := newTestApp(t, nil)
+	app.user = testUser("fqhost", model.Account{ID: "acc-1", Name: "Alpha"}, model.Account{ID: "acc-2", Name: "Beta"})
+
+	app.checkSignedInAccount("acc-1", "Alpha")
+	if n := len(app.mainWin.Canvas().Overlays().List()); n != 0 {
+		t.Fatalf("no dialog expected when the session is in the wanted account, got %d", n)
+	}
+
+	app.checkSignedInAccount("acc-2", "Beta")
+	if !topLabel(app, func(s string) bool {
+		return strings.Contains(s, "signed in to Alpha, not Beta")
+	}) {
+		t.Error("expected a dialog naming both accounts")
 	}
 }
