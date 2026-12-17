@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, YY.W.0 without zero padding (for example 26.7.0). Empty means the current ISO week, or the next free one."
+        description: "Version to release (optional), for example 27.7.0. Leave empty to use the current week, or the next free one."
         type: string
         required: false
         default: ""
